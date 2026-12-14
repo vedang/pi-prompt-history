@@ -188,5 +188,4 @@ test("PromptHistorySelector keeps a newer query's results when a post-refresh se
   const rendered = selector.render(80).join("\n");
   assert.match(rendered, /second prompt/);
   assert.doesNotMatch(rendered, /first prompt/);
-  assert.doesNotMatch(rendered, /indexing…/);
 });

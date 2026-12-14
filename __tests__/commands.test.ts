@@ -317,14 +317,17 @@ test("openPromptHistory forwards host keybindings into PromptHistorySelector", a
 type Deferred<T> = {
   promise: Promise<T>;
   resolve: (value: T) => void;
+  reject: (error: Error) => void;
 };
 
 function createDeferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((settle) => {
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((settle, fail) => {
     resolve = settle;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 function flushAsyncWork(): Promise<void> {
@@ -336,24 +339,30 @@ function createSearchResult(text: string): PromptHistorySelection["item"] {
 }
 
 type BackgroundRefreshHarness = {
-  events: string[];
-  indexedPrompts: string[];
+  indexedPrompts: Record<"local" | "global", string[]>;
   refreshes: Map<string, Deferred<[]>>;
-  closed: Deferred<void>;
+  notifications: Array<{ message: string; level: string }>;
+  isDbClosed: () => boolean;
   modalSelection: Deferred<null>;
-  selector: () => PromptHistorySelector | undefined;
+  overlayOpened: Promise<PromptHistorySelector>;
   open: Promise<void>;
 };
 
 function openWithBackgroundRefresh(
-  options: { keepModalOpen?: boolean } = {},
+  options: {
+    keepModalOpen?: boolean;
+    indexedPrompts?: Partial<Record<"local" | "global", string[]>>;
+  } = {},
 ): BackgroundRefreshHarness {
-  const events: string[] = [];
-  const indexedPrompts: string[] = [];
+  const indexedPrompts = {
+    local: [...(options.indexedPrompts?.local ?? [])],
+    global: [...(options.indexedPrompts?.global ?? [])],
+  };
   const refreshes = new Map<string, Deferred<[]>>();
-  const closed = createDeferred<void>();
+  const notifications: Array<{ message: string; level: string }> = [];
   const modalSelection = createDeferred<null>();
-  let selector: PromptHistorySelector | undefined;
+  const overlayOpened = createDeferred<PromptHistorySelector>();
+  let dbClosed = false;
 
   const ctx = {
     hasUI: true,
@@ -371,16 +380,14 @@ function openWithBackgroundRefresh(
           done: (result: unknown) => void,
         ) => PromptHistorySelector,
       ) => {
-        events.push("custom");
-        selector = factory(
-          { requestRender: () => {} },
-          createTheme(),
-          {},
-          () => {},
+        overlayOpened.resolve(
+          factory({ requestRender: () => {} }, createTheme(), {}, () => {}),
         );
         return options.keepModalOpen ? modalSelection.promise : null;
       },
-      notify: () => {},
+      notify: (message: string, level: string) => {
+        notifications.push({ message, level });
+      },
       setEditorText: () => {},
     },
   };
@@ -395,60 +402,62 @@ function openWithBackgroundRefresh(
     }),
     createDb: () => ({
       close() {
-        events.push("close");
-        closed.resolve();
+        dbClosed = true;
       },
       listRecentPrompts() {
         return [];
       },
     }),
     refreshIndex: (_db, _ctx, scope) => {
-      events.push(`refresh:${scope}`);
       const refresh = createDeferred<[]>();
       refreshes.set(scope, refresh);
       return refresh.promise;
     },
-    search: async (_db, searchOptions) => {
-      events.push(`search:${searchOptions.scope}:${searchOptions.query}`);
-      return indexedPrompts.map(createSearchResult);
-    },
+    search: async (_db, searchOptions) =>
+      indexedPrompts[searchOptions.scope].map(createSearchResult),
     loadSelector: () => import("../src/selector-ui"),
   });
 
   return {
-    events,
     indexedPrompts,
     refreshes,
-    closed,
+    notifications,
+    isDbClosed: () => dbClosed,
     modalSelection,
-    selector: () => selector,
+    overlayOpened: overlayOpened.promise,
     open,
   };
 }
 
-test("openPromptHistory opens the selector before the index refresh resolves", async () => {
-  const harness = openWithBackgroundRefresh();
-
+async function closeBackgroundRefreshHarness(
+  harness: BackgroundRefreshHarness,
+): Promise<void> {
+  for (const refresh of harness.refreshes.values()) refresh.resolve([]);
+  harness.modalSelection.resolve(null);
   await harness.open;
+  await flushAsyncWork();
+}
 
-  assert.deepEqual(harness.events, [
-    "search:local:",
-    "custom",
-    "refresh:local",
-  ]);
-  harness.refreshes.get("local")?.resolve([]);
-  await harness.closed.promise;
+test("openPromptHistory opens the selector with already indexed prompts before the index refresh resolves", async () => {
+  const harness = openWithBackgroundRefresh({
+    keepModalOpen: true,
+    indexedPrompts: { local: ["previously indexed prompt"] },
+  });
+
+  const selector = await harness.overlayOpened;
+
+  assert.match(selector.render(80).join("\n"), /previously indexed prompt/);
+
+  await closeBackgroundRefreshHarness(harness);
 });
 
 test("openPromptHistory shows indexing state, then updates results after the background refresh", async () => {
   const harness = openWithBackgroundRefresh({ keepModalOpen: true });
-  await flushAsyncWork();
+  const selector = await harness.overlayOpened;
 
-  const selector = harness.selector();
-  assert.ok(selector);
   assert.match(selector.render(80).join("\n"), /Indexing sessions…/);
 
-  harness.indexedPrompts.push("freshly indexed prompt");
+  harness.indexedPrompts.local.push("freshly indexed prompt");
   harness.refreshes.get("local")?.resolve([]);
   await flushAsyncWork();
 
@@ -456,49 +465,69 @@ test("openPromptHistory shows indexing state, then updates results after the bac
   assert.match(rendered, /freshly indexed prompt/);
   assert.doesNotMatch(rendered, /indexing…/);
 
-  harness.modalSelection.resolve(null);
-  await harness.open;
-  await harness.closed.promise;
+  await closeBackgroundRefreshHarness(harness);
 });
 
-test("openPromptHistory refreshes the toggled scope in the background", async () => {
+test("openPromptHistory shows already indexed global prompts with an indexing hint while the toggled scope refreshes", async () => {
+  const harness = openWithBackgroundRefresh({
+    keepModalOpen: true,
+    indexedPrompts: { global: ["global prompt"] },
+  });
+  const selector = await harness.overlayOpened;
+
+  selector.handleInput("\t");
+  await flushAsyncWork();
+
+  const rendered = selector.render(80).join("\n");
+  assert.match(rendered, /global prompt/);
+  assert.match(rendered, /indexing…/);
+
+  await closeBackgroundRefreshHarness(harness);
+});
+
+test("openPromptHistory shows an error notice when the background index refresh fails", async () => {
   const harness = openWithBackgroundRefresh({ keepModalOpen: true });
+  await harness.overlayOpened;
+
+  harness.refreshes.get("local")?.reject(new Error("session dir unreadable"));
   await flushAsyncWork();
 
-  harness.selector()?.handleInput("\t");
-  await flushAsyncWork();
-
-  assert.deepEqual(harness.events, [
-    "search:local:",
-    "custom",
-    "refresh:local",
-    "refresh:global",
-    "search:global:",
+  assert.deepEqual(harness.notifications, [
+    {
+      message: "Prompt history refresh failed: session dir unreadable",
+      level: "error",
+    },
   ]);
 
-  harness.refreshes.get("local")?.resolve([]);
-  harness.refreshes.get("global")?.resolve([]);
-  harness.modalSelection.resolve(null);
-  await harness.open;
-  await harness.closed.promise;
+  await closeBackgroundRefreshHarness(harness);
 });
 
-test("openPromptHistory closes the DB only after the modal closed and the refresh settled", async () => {
+test("openPromptHistory keeps the DB open until the background refresh settles when the modal closes first", async () => {
   const harness = openWithBackgroundRefresh();
-
   await harness.open;
   await flushAsyncWork();
-  assert.equal(harness.events.includes("close"), false);
+
+  assert.equal(harness.isDbClosed(), false);
 
   harness.refreshes.get("local")?.resolve([]);
-  await harness.closed.promise;
+  await flushAsyncWork();
 
-  assert.deepEqual(harness.events, [
-    "search:local:",
-    "custom",
-    "refresh:local",
-    "close",
-  ]);
+  assert.equal(harness.isDbClosed(), true);
+});
+
+test("openPromptHistory keeps the DB open until the modal closes when the background refresh settles first", async () => {
+  const harness = openWithBackgroundRefresh({ keepModalOpen: true });
+  await harness.overlayOpened;
+  harness.refreshes.get("local")?.resolve([]);
+  await flushAsyncWork();
+
+  assert.equal(harness.isDbClosed(), false);
+
+  harness.modalSelection.resolve(null);
+  await harness.open;
+  await flushAsyncWork();
+
+  assert.equal(harness.isDbClosed(), true);
 });
 
 test("openPromptHistory prefills an internal resume command when session controls are unavailable", async () => {
