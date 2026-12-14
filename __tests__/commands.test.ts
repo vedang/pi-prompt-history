@@ -8,6 +8,7 @@ import {
   registerPromptHistoryCommands,
 } from "../src/commands";
 import promptHistoryExtension from "../src/index";
+import type { SearchScope } from "../src/search";
 import type {
   PromptHistorySelection,
   PromptHistorySelector,
@@ -339,7 +340,7 @@ function createSearchResult(text: string): PromptHistorySelection["item"] {
 }
 
 type BackgroundRefreshHarness = {
-  indexedPrompts: Record<"local" | "global", string[]>;
+  indexedPrompts: Record<SearchScope, string[]>;
   refreshes: Map<string, Deferred<[]>>;
   notifications: Array<{ message: string; level: string }>;
   isDbClosed: () => boolean;
@@ -351,7 +352,7 @@ type BackgroundRefreshHarness = {
 function openWithBackgroundRefresh(
   options: {
     keepModalOpen?: boolean;
-    indexedPrompts?: Partial<Record<"local" | "global", string[]>>;
+    indexedPrompts?: Partial<Record<SearchScope, string[]>>;
   } = {},
 ): BackgroundRefreshHarness {
   const indexedPrompts = {
