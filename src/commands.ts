@@ -193,26 +193,46 @@ export async function openPromptHistory(
   const config = resolveConfig(ctx.cwd);
   const db = createDb(config);
   const initialQuery = ctx.ui.getEditorText();
-  const refreshedScopes = new Map<SearchScope, Promise<void>>();
-  const ensureScopeRefreshed = (scope: SearchScope): Promise<void> => {
-    const existing = refreshedScopes.get(scope);
-    if (existing) return existing;
 
-    const wrapped = refreshIndex(db, ctx, scope, false)
-      .then(() => {})
-      .catch((error) => {
-        refreshedScopes.delete(scope);
-        throw error;
-      });
-    refreshedScopes.set(scope, wrapped);
-    return wrapped;
+  // [tag:prompt_history_background_refresh] The overlay opens with whatever is
+  // already indexed. Index refreshes run in the background, so the DB may only
+  // close once the modal is gone and every refresh/search using it settled.
+  let modalClosed = false;
+  const pendingDbWork = new Set<Promise<unknown>>();
+  const trackDbWork = <T>(work: Promise<T>): Promise<T> => {
+    pendingDbWork.add(work);
+    const untrack = () => pendingDbWork.delete(work);
+    work.then(untrack, untrack);
+    return work;
   };
 
-  const searchWithCurrentContext = (
+  const refreshedScopes = new Map<SearchScope, Promise<void>>();
+  const refreshScopeIndex = (scope: SearchScope): Promise<void> => {
+    const existing = refreshedScopes.get(scope);
+    if (existing) return existing;
+    if (modalClosed) return Promise.resolve();
+
+    const refresh = trackDbWork(refreshIndex(db, ctx, scope, false)).then(
+      () => {},
+      (error: unknown) => {
+        refreshedScopes.delete(scope);
+        ctx.ui.notify(
+          `Prompt history refresh failed: ${formatErrorMessage(error)}`,
+          "error",
+        );
+      },
+    );
+    refreshedScopes.set(scope, refresh);
+    return refresh;
+  };
+
+  const searchCurrentIndex = (
     query: string,
     scope: SearchScope,
-  ): Promise<PromptSearchResult[]> =>
-    ensureScopeRefreshed(scope).then(() =>
+  ): Promise<PromptSearchResult[]> => {
+    if (modalClosed) return Promise.resolve([]);
+
+    return trackDbWork(
       search(db, {
         scope,
         cwd: ctx.cwd,
@@ -220,41 +240,49 @@ export async function openPromptHistory(
         limit: config.maxResults,
       }),
     );
+  };
+
+  const markModalClosed = () => {
+    modalClosed = true;
+  };
 
   try {
-    const initialResults = await searchWithCurrentContext(
+    const initialResults = await searchCurrentIndex(
       resolvePromptHistoryQueryIntent(initialQuery).query,
       initialScope,
     );
 
     const { PromptHistorySelector } = await loadSelector();
-    const selection = await ctx.ui.custom<PromptHistorySelection | null>(
-      (tui, theme, keybindings, done) =>
-        new PromptHistorySelector({
-          tui,
-          theme: theme as PromptHistorySelectorOptions["theme"],
-          initialScope,
-          initialResults,
-          initialQuery,
-          primaryAction: config.primaryAction,
-          currentCwd: ctx.cwd,
-          activeSessionFile: getActiveSessionFile(ctx),
-          keybindings,
-          onSearch: searchWithCurrentContext,
-          onSelect: (result) => done(result),
-          onCancel: () => done(null),
-        }),
-      {
-        overlay: true,
-        overlayOptions: {
-          width: "70%",
-          minWidth: 60,
-          maxHeight: "70%",
-          anchor: "center",
-          margin: 1,
+    const selection = await ctx.ui
+      .custom<PromptHistorySelection | null>(
+        (tui, theme, keybindings, done) =>
+          new PromptHistorySelector({
+            tui,
+            theme: theme as PromptHistorySelectorOptions["theme"],
+            initialScope,
+            initialResults,
+            initialQuery,
+            primaryAction: config.primaryAction,
+            currentCwd: ctx.cwd,
+            activeSessionFile: getActiveSessionFile(ctx),
+            keybindings,
+            onSearch: searchCurrentIndex,
+            refreshScopeIndex,
+            onSelect: (result) => done(result),
+            onCancel: () => done(null),
+          }),
+        {
+          overlay: true,
+          overlayOptions: {
+            width: "70%",
+            minWidth: 60,
+            maxHeight: "70%",
+            anchor: "center",
+            margin: 1,
+          },
         },
-      },
-    );
+      )
+      .finally(markModalClosed);
 
     if (!selection) {
       return;
@@ -273,8 +301,21 @@ export async function openPromptHistory(
       selection,
     );
   } finally {
-    db.close();
+    markModalClosed();
+    // [ref:prompt_history_background_refresh]
+    void Promise.allSettled([...pendingDbWork])
+      .then(() => db.close())
+      .catch((error: unknown) => {
+        ctx.ui.notify(
+          `Prompt history DB close failed: ${formatErrorMessage(error)}`,
+          "error",
+        );
+      });
   }
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 export async function handlePromptHistorySelection(

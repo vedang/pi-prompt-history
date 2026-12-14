@@ -173,6 +173,11 @@ export interface PromptHistorySelectorOptions {
     query: string,
     scope: SearchScope,
   ) => Promise<PromptSearchResult[]>;
+  /**
+   * Starts (or reuses) a background index refresh for `scope`. Must resolve,
+   * never reject; the selector re-runs the current search once it does.
+   */
+  refreshScopeIndex?: (scope: SearchScope) => Promise<void>;
   onSelect: (selection: PromptHistorySelection) => void;
   onCancel: () => void;
 }
@@ -182,6 +187,7 @@ export class PromptHistorySelector implements Focusable {
   private readonly tui: TUI;
   private readonly theme: PromptHistoryTheme;
   private readonly onSearch: PromptHistorySelectorOptions["onSearch"];
+  private readonly refreshScopeIndex: PromptHistorySelectorOptions["refreshScopeIndex"];
   private readonly onSelect: PromptHistorySelectorOptions["onSelect"];
   private readonly onCancel: PromptHistorySelectorOptions["onCancel"];
   private readonly maxVisible: number;
@@ -194,6 +200,8 @@ export class PromptHistorySelector implements Focusable {
   private results: PromptSearchResult[];
   private selectedIndex = 0;
   private loading = false;
+  private indexingScope: SearchScope | null = null;
+  private disposed = false;
   private requestId = 0;
   private _focused = false;
 
@@ -212,6 +220,7 @@ export class PromptHistorySelector implements Focusable {
     this.scope = options.initialScope;
     this.query = options.initialQuery ?? "";
     this.onSearch = options.onSearch;
+    this.refreshScopeIndex = options.refreshScopeIndex;
     this.onSelect = options.onSelect;
     this.onCancel = options.onCancel;
     this.maxVisible = options.maxVisible ?? 8;
@@ -225,11 +234,13 @@ export class PromptHistorySelector implements Focusable {
     };
     this.results = this.orderResults(options.initialResults);
     this.input.setValue(this.query);
+    this.watchScopeIndexRefresh();
   }
 
   handleInput(data: string): void {
     if (matchesKey(data, Key.tab) || matchesKey(data, Key.ctrl("r"))) {
       this.scope = togglePromptHistoryScope(this.scope);
+      this.watchScopeIndexRefresh();
       void this.refreshResults();
       return;
     }
@@ -302,7 +313,7 @@ export class PromptHistorySelector implements Focusable {
     lines.push(
       boxLine(
         dim(
-          `${this.results.length} result${this.results.length === 1 ? "" : "s"}${this.loading ? " • searching…" : ""}`,
+          `${this.results.length} result${this.results.length === 1 ? "" : "s"}${this.loading ? " • searching…" : ""}${this.isIndexing() ? " • indexing…" : ""}`,
         ),
         innerWidth,
         border,
@@ -311,7 +322,15 @@ export class PromptHistorySelector implements Focusable {
     lines.push(border(`├${"─".repeat(innerWidth)}┤`));
 
     if (this.results.length === 0) {
-      lines.push(boxLine(muted("No matching prompts"), innerWidth, border));
+      lines.push(
+        boxLine(
+          muted(
+            this.isIndexing() ? "Indexing sessions…" : "No matching prompts",
+          ),
+          innerWidth,
+          border,
+        ),
+      );
     } else {
       for (const section of this.getVisibleSections()) {
         lines.push(
@@ -378,6 +397,27 @@ export class PromptHistorySelector implements Focusable {
     this.input.invalidate();
   }
 
+  dispose(): void {
+    this.disposed = true;
+  }
+
+  private isIndexing(): boolean {
+    return this.indexingScope === this.scope;
+  }
+
+  private watchScopeIndexRefresh(): void {
+    if (!this.refreshScopeIndex) return;
+
+    const scope = this.scope;
+    this.indexingScope = scope;
+    const onRefreshed = () => {
+      if (this.disposed || this.scope !== scope) return;
+      this.indexingScope = null;
+      void this.refreshResults();
+    };
+    this.refreshScopeIndex(scope).then(onRefreshed, onRefreshed);
+  }
+
   private resolveNavigationDelta(data: string): number | null {
     for (const binding of NAVIGATION_BINDINGS) {
       if (
@@ -438,13 +478,15 @@ export class PromptHistorySelector implements Focusable {
   }
 
   private async refreshResults(): Promise<void> {
+    if (this.disposed) return;
+
     const requestId = ++this.requestId;
     this.loading = true;
     this.tui.requestRender();
 
     try {
       const results = await this.onSearch(this.queryIntent().query, this.scope);
-      if (requestId !== this.requestId) {
+      if (requestId !== this.requestId || this.disposed) {
         return;
       }
       this.results = this.orderResults(results);
@@ -453,7 +495,7 @@ export class PromptHistorySelector implements Focusable {
         Math.max(0, this.results.length - 1),
       );
     } finally {
-      if (requestId === this.requestId) {
+      if (requestId === this.requestId && !this.disposed) {
         this.loading = false;
         this.tui.requestRender();
       }

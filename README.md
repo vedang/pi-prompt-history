@@ -110,6 +110,8 @@ The indexer:
 - appends new prompts when a session grows
 - rebuilds a session index when the file shrinks or when reindex is forced
 
+`Ctrl+R` opens the overlay right away with prompts that are already indexed. The index refresh for the current scope runs in the background, and the results update when it finishes.
+
 ## Notes
 
 - This extension replaces the editor contents with the selected prompt, matching shell reverse-history search semantics.
